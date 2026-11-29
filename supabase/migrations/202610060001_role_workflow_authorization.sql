@@ -10,7 +10,7 @@ create or replace function public.can_view_submission(
   p_status public.document_status
 )
 returns boolean
-language sql stable security definer set search_path = public
+language sql stable security invoker set search_path = public
 as $$
   select coalesce(case public.current_app_role()
     when 'admin' then true
@@ -32,7 +32,7 @@ create or replace function public.can_transition_for_current_user(
   p_reviewer_id uuid
 )
 returns boolean
-language sql stable security definer set search_path = public
+language sql stable security invoker set search_path = public
 as $$
   select coalesce(public.valid_status_transition(p_from, p_to) and case public.current_app_role()
     when 'admin' then true
@@ -283,7 +283,7 @@ with check (
   uploaded_by = auth.uid() and exists (
     select 1 from public.document_submissions d where d.id = document_id and
     (public.current_app_role() = 'admin' or
-      (public.current_app_role() = 'qms' and d.created_by = auth.uid()) or
+      (public.current_app_role() = 'qms' and d.created_by = auth.uid() and d.status in ('draft','need_revision')) or
       (public.current_app_role() = 'qms_section_head' and d.status in ('submitted','resubmitted','under_review')) or
       (public.current_app_role() = 'qmsr' and d.reviewer_id = auth.uid() and d.status = 'qmsr_review'))
   )

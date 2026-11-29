@@ -4,13 +4,13 @@ import Link from 'next/link';
 import { useSearchParams } from 'next/navigation';
 import { Suspense, useEffect, useMemo, useState } from 'react';
 import * as XLSX from 'xlsx';
-import { formatDate, getActionRequired, getSlaStatus, priorityLabels, statusLabels, statusOrder, currentMonthKey } from '@/lib/qms';
+import { canSubmitDocument, formatDate, getActionRequired, getSlaStatus, priorityLabels, statusLabels, statusOrder, currentMonthKey } from '@/lib/qms';
 import { PageHeading, PriorityBadge, SlaBadge, StatusBadge } from '@/components/ui';
 import { useQmsData } from '@/components/qms-data-provider';
 import { getSupabaseBrowserClient, isDemoMode } from '@/lib/supabase/client';
 
 function DocumentsContent({ initialStatus, initialSla }: { initialStatus: string; initialSla: string }) {
-  const { submissions, departments, documentTypes, reviewers, loading, error, reload } = useQmsData();
+  const { submissions, departments, documentTypes, reviewers, user, loading, error, reload } = useQmsData();
   const [isAdmin, setIsAdmin] = useState(false);
   const [deletingId, setDeletingId] = useState('');
   const [actionMessage, setActionMessage] = useState('');
@@ -90,8 +90,7 @@ function DocumentsContent({ initialStatus, initialSla }: { initialStatus: string
   };
 
   return <>
-    <PageHeading eyebrow="DATABASE DOKUMEN" title="Semua Dokumen" description="Cari dan kelola seluruh pengajuan dokumen QMS."
-      action={<div className="heading-actions"><button className="button secondary export-button" onClick={exportXlsx}>↓ Export Excel</button><Link href="/new" className="button primary">＋ Pengajuan Baru</Link></div>} />
+    <PageHeading eyebrow="DATABASE DOKUMEN" title={user?.role === 'qms' ? 'Pengajuan Saya' : user?.role === 'qmsr' || user?.role === 'qms_section_head' ? 'Dokumen dalam Workflow' : 'Semua Dokumen'} description={user?.role === 'qms' ? 'Tracking pengajuan dokumen yang Anda buat.' : 'Cari dan lihat dokumen sesuai akses dan tahap workflow Anda.'} action={<div className="heading-actions"><button className="button secondary export-button" onClick={exportXlsx}>↓ Export Excel</button>{canSubmitDocument(user) && <Link href="/new" className="button primary">＋ Pengajuan Baru</Link>}</div>} />
     <div className="panel document-panel">
       <div className="documents-toolbar">
         <label className="search-box"><span>⌕</span><input placeholder="Cari nomor dokumen, judul, PIC..." value={query} onChange={event => setQuery(event.target.value)} /><kbd>⌘ K</kbd></label>
