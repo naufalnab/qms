@@ -22,7 +22,8 @@ export async function updateSession(request: NextRequest) {
   const claims = data?.claims;
   const isLogin = request.nextUrl.pathname === '/login';
   const isAuthCallback = request.nextUrl.pathname === '/auth/callback';
-  if ((error || !claims) && !isLogin && !isAuthCallback) {
+  const isAcceptInvite = request.nextUrl.pathname === '/accept-invite';
+  if ((error || !claims) && !isLogin && !isAuthCallback && !isAcceptInvite) {
     const loginUrl = request.nextUrl.clone();
     loginUrl.pathname = '/login';
     loginUrl.searchParams.set('next', request.nextUrl.pathname);
