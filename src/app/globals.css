@@ -1242,3 +1242,12 @@ body{color:var(--foreground)}
  .documents-export-actions .button { flex:1; }
  .master-toolbar .master-users-create { grid-template-columns:1fr; }
 }
+
+/* QMS-HOTFIX-20261129-001: reviewer handoff picker and creation notice */
+.workflow-note.handoff-reviewer select{display:block;width:100%;height:40px;margin-top:6px;border:1px solid var(--line);border-radius:6px;background:var(--paper);color:var(--ink);padding:0 10px;font-size:12px;outline:none}
+.workflow-note.handoff-reviewer select:focus{border-color:#9ab0ff;box-shadow:0 0 0 2px #315fe815}
+.workflow-note.handoff-reviewer select:disabled{opacity:.7;cursor:not-allowed}
+.handoff-warning{display:block;margin-top:8px;padding:8px 10px;border-radius:6px;background:#fff4e5;color:#8a4b08;font-size:11px;font-weight:600;line-height:1.45}
+.creation-notice{margin-bottom:16px;font-size:13px;line-height:1.5}
+[data-color-scheme="dark"] .workflow-note.handoff-reviewer select{background:var(--input-surface);border-color:#293951;color:#F1F5F9}
+[data-color-scheme="dark"] .handoff-warning{background:#3a2a12;color:#fcd9a5}

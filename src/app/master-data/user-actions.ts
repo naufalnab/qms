@@ -1,7 +1,7 @@
 'use server';
 
 import { createServerClient } from '@supabase/ssr';
-import { createClient, type User } from '@supabase/supabase-js';
+import { createClient, type SupabaseClient, type User } from '@supabase/supabase-js';
 import { cookies } from 'next/headers';
 
 const validRoles = ['admin', 'qms', 'qms_section_head', 'qmsr'] as const;
@@ -30,6 +30,20 @@ async function getAdminContext() {
 
   const adminClient = createClient(url, secretKey, { auth: { autoRefreshToken: false, persistSession: false, detectSessionInUrl: false } });
   return { adminClient, user } as const;
+}
+
+type AdminClient = SupabaseClient;
+
+/**
+ * A QMSR account is only assignable after it has a reviewer master-data row.
+ * Register it when the account is created or given the QMSR role. Insert-only:
+ * a reviewer row an admin deliberately deactivated is never reactivated here.
+ */
+async function ensureReviewerRegistration(adminClient: AdminClient, userId: string): Promise<string | null> {
+  const { error } = await adminClient
+    .from('reviewers')
+    .upsert({ id: userId, is_active: true }, { onConflict: 'id', ignoreDuplicates: true });
+  return error ? 'Akun dibuat, tetapi pendaftaran reviewer QMSR belum berhasil. Daftarkan manual di Master Data → Reviewer.' : null;
 }
 
 export async function listManagedUsers(): Promise<ActionResult> {
@@ -71,7 +85,8 @@ export async function inviteManagedUser(emailValue: string, nameValue: string, r
   if (!data.user) return { error: 'Supabase tidak mengembalikan akun undangan.' };
   const { error: insertError } = await context.adminClient.from('profiles').upsert({ id: data.user.id, full_name: fullName, role: roleValue, is_active: true }, { onConflict: 'id' });
   if (insertError) return { error: `Undangan terkirim, tetapi profil belum tersimpan: ${insertError.message}` };
-  return { message: `Undangan berhasil dikirim ke ${email}.` };
+  const reviewerWarning = roleValue === 'qmsr' ? await ensureReviewerRegistration(context.adminClient, data.user.id) : null;
+  return { message: `Undangan berhasil dikirim ke ${email}.${reviewerWarning ? ` ${reviewerWarning}` : ''}` };
 }
 
 export async function createManagedUser(emailValue: string, nameValue: string, password: string, roleValue: string): Promise<ActionResult> {
@@ -103,7 +118,8 @@ export async function createManagedUser(emailValue: string, nameValue: string, p
     await context.adminClient.auth.admin.deleteUser(data.user.id);
     return { error: `Profil belum tersimpan dan akun dibatalkan: ${profileError.message}` };
   }
-  return { message: `Akun ${email} berhasil dibuat. Sampaikan kata sandi awal kepada pengguna agar bisa login.` };
+  const reviewerWarning = roleValue === 'qmsr' ? await ensureReviewerRegistration(context.adminClient, data.user.id) : null;
+  return { message: `Akun ${email} berhasil dibuat. Sampaikan kata sandi awal kepada pengguna agar bisa login.${reviewerWarning ? ` ${reviewerWarning}` : ''}` };
 }
 
 export async function updateManagedUser(id: string, nameValue: string, roleValue: string, active: boolean): Promise<ActionResult> {
@@ -129,5 +145,9 @@ export async function updateManagedUser(id: string, nameValue: string, roleValue
     user_metadata: { full_name: fullName },
   });
   if (authUpdateError) return { error: `Profil tersimpan, tetapi metadata akun belum berhasil diperbarui: ${authUpdateError.message}` };
+  if (roleValue === 'qmsr' && active && current.role !== 'qmsr') {
+    const reviewerWarning = await ensureReviewerRegistration(context.adminClient, id);
+    if (reviewerWarning) return { message: `Pengguna diperbarui. ${reviewerWarning}` };
+  }
   return { message: active ? 'Pengguna berhasil diperbarui dan diaktifkan.' : 'Pengguna dinonaktifkan. Data dan riwayat dokumennya tetap tersimpan.' };
 }

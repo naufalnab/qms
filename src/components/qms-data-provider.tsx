@@ -14,6 +14,14 @@ import {
 } from '@/lib/qms';
 import { demoMasterData, loadMasterData, loadSubmissions } from '@/lib/qms-data';
 import { getSupabaseBrowserClient, isDemoMode } from '@/lib/supabase/client';
+import { classifyQmsError } from '@/lib/qms-errors';
+
+class QmsLoadError extends Error {}
+
+function isTransientAuthError(error: { status?: number; name?: string; message?: string }) {
+  const status = Number(error.status ?? 0);
+  return status >= 500 || status === 0 && /fetch|network|timeout/i.test(error.message || '') || error.name === 'AuthRetryableFetchError';
+}
 
 type QmsData = {
   submissions: Submission[];
@@ -69,36 +77,59 @@ export function QmsDataProvider({ children }: { children: React.ReactNode }) {
       return;
     }
     setLoading(true);
+    let stage = 'session';
     try {
-      const [{ data: { user: authUser }, error: authError }, documents, masterData] = await Promise.all([
-        client.auth.getUser(),
-        loadSubmissions(client),
-        loadMasterData(client)
-      ]);
-      if (authError || !authUser) throw authError || new Error('Sesi login tidak tersedia.');
+      // Resolve identity first so authorization problems are reported as such
+      // instead of being hidden behind a generic data-loading error.
+      // Retry transient auth-server failures (5xx / network) before concluding
+      // that the session is invalid.
+      let authResult = await client.auth.getUser();
+      for (let attempt = 1; attempt <= 2 && authResult.error && isTransientAuthError(authResult.error); attempt += 1) {
+        await new Promise(resolve => setTimeout(resolve, 400 * attempt));
+        authResult = await client.auth.getUser();
+      }
+      const { data: { user: authUser }, error: authError } = authResult;
+      if (authError && isTransientAuthError(authError)) {
+        throw new QmsLoadError('Server autentikasi sedang tidak merespons. Periksa koneksi Anda lalu muat ulang halaman.');
+      }
+      if (authError || !authUser) {
+        throw new QmsLoadError('Sesi login Anda telah berakhir atau tidak valid. Silakan keluar lalu masuk kembali.');
+      }
 
+      stage = 'profile';
       const { data: profile, error: profileError } = await client
         .from('profiles')
         .select('id,full_name,role,is_active')
         .eq('id', authUser.id)
         .maybeSingle();
-
-      if (profileError || !profile || !profile.is_active) {
-        throw profileError || new Error('Profil QMS tidak aktif.');
+      if (profileError) throw profileError;
+      if (!profile) {
+        throw new QmsLoadError('Akun Anda belum memiliki profil QMS. Minta Admin melengkapi akun di Master Data → Pengguna.');
       }
-
+      if (!profile.is_active) {
+        throw new QmsLoadError('Akun QMS Anda sedang nonaktif. Hubungi Admin untuk mengaktifkan kembali.');
+      }
       const role = profile.role as AppRole;
       if (!['admin', 'qms', 'qms_section_head', 'qmsr'].includes(role)) {
-        throw new Error('Role QMS tidak valid.');
+        throw new QmsLoadError('Role akun Anda tidak dikenali. Hubungi Admin untuk memperbaiki role pengguna.');
       }
+
+      stage = 'documents';
+      const [documents, masterData] = await Promise.all([loadSubmissions(client), loadMasterData(client)]);
 
       setUser({ id: authUser.id, fullName: profile.full_name, role });
       setSubmissions(documents);
       setMasters(masterData);
       setError('');
-    } catch {
+    } catch (loadError) {
       setUser(null);
-      setError('Data dokumen gagal dimuat. Periksa sesi dan akses database.');
+      if (loadError instanceof QmsLoadError) {
+        setError(loadError.message);
+      } else {
+        const info = classifyQmsError(loadError);
+        console.error('[qms] data load failed', { stage, kind: info.kind });
+        setError(`Data dokumen gagal dimuat. ${info.message}`);
+      }
     } finally {
       setLoading(false);
     }

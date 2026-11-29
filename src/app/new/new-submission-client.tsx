@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import {
   calculateBusinessDueDate,
   companies,
@@ -16,14 +16,17 @@ import {
   type Priority,
   type Submission
 } from '@/lib/qms';
-import { uploadAttachment } from '@/lib/qms-data';
+import { createSubmission } from '@/lib/qms-data';
+import { attachmentAccept, classifyQmsError, qmsErrorMessage, validateAttachment } from '@/lib/qms-errors';
 import { PageHeading } from '@/components/ui';
 import { useQmsData } from '@/components/qms-data-provider';
 import { getSupabaseBrowserClient, isDemoMode } from '@/lib/supabase/client';
 
 export default function NewSubmission() {
   const router = useRouter();
-  const { departments, documentTypes, reviewers, reload, loading } = useQmsData();
+  const { departments, documentTypes, reload, loading } = useQmsData();
+  const formRef = useRef<HTMLFormElement>(null);
+  const inFlight = useRef(false);
 
   const [company, setCompany] = useState<Company>(defaultCompany);
   const [condition, setCondition] = useState<Condition>('new');
@@ -41,8 +44,11 @@ export default function NewSubmission() {
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files[0]) {
       const file = e.target.files[0];
-      if (file.size > 10485760) {
-        setError('Ukuran file maksimal adalah 10MB.');
+      const invalid = validateAttachment(file);
+      if (invalid) {
+        setError(invalid);
+        setSelectedFile(null);
+        e.target.value = '';
         return;
       }
       setSelectedFile(file);
@@ -51,23 +57,20 @@ export default function NewSubmission() {
   };
 
   const submit = async (asDraft: boolean) => {
-    const form = document.querySelector('form') as HTMLFormElement;
-    if (!form.reportValidity()) return;
+    if (inFlight.current) return;
+    const form = formRef.current;
+    if (!form || !form.reportValidity()) return;
 
     const values = new FormData(form);
     const reason = String(values.get('reason') || '');
-    const reviewerId = String(values.get('reviewer') || '');
     const rawRemarks = String(values.get('remarks') || '');
 
     if (condition === 'existing' && !reason.trim()) {
       setError('Alasan perubahan wajib diisi untuk dokumen lama.');
       return;
     }
-    if (!asDraft && !reviewerId) {
-      setError('Pilih reviewer QMSR sebelum mengirim pengajuan.');
-      return;
-    }
 
+    inFlight.current = true;
     setError('');
     setSaving(true);
 
@@ -91,8 +94,8 @@ export default function NewSubmission() {
           revision: String(values.get('revision')),
           reason,
           pic: String(values.get('pic')),
-          reviewer: reviewers.find(item => item.id === reviewerId)?.name || 'Junita Dwi Lia H.',
-          reviewerId,
+          reviewer: '—',
+          reviewerId: undefined,
           priority,
           sla: targetWorkingDays,
           due: dueDate,
@@ -132,88 +135,48 @@ export default function NewSubmission() {
       const client = getSupabaseBrowserClient();
       if (!client) throw new Error('Konfigurasi Supabase tidak tersedia.');
 
-      const { data: { user } } = await client.auth.getUser();
-      if (!user) throw new Error('Sesi login berakhir. Silakan masuk kembali.');
+      const { data: { user }, error: authError } = await client.auth.getUser();
+      if (authError || !user) throw new Error(qmsErrorMessage({ code: 'PGRST301' }));
 
       const [departmentRow, typeRow] = await Promise.all([
-        client.from('departments').select('id').eq('name', String(values.get('department'))).single(),
-        client.from('document_types').select('id,default_sla_days').eq('name', type).single(),
+        client.from('departments').select('id').eq('name', String(values.get('department'))).maybeSingle(),
+        client.from('document_types').select('id,default_sla_days').eq('name', type).maybeSingle(),
       ]);
+      if (departmentRow.error || typeRow.error) throw departmentRow.error || typeRow.error;
+      if (!departmentRow.data || !typeRow.data) throw { hint: 'master_data' };
 
-      if (departmentRow.error || typeRow.error) {
-        throw new Error('Master data departemen atau jenis dokumen belum lengkap.');
-      }
-
-      let activeReviewerId: string | null = null;
-      if (reviewerId) {
-        const reviewer = await client.from('reviewers').select('id').eq('id', reviewerId).eq('is_active', true).maybeSingle();
-        if (reviewer.error || !reviewer.data) {
-          throw new Error('Reviewer belum terdaftar sebagai reviewer aktif.');
-        }
-        activeReviewerId = reviewer.data.id;
-      }
-
-      // Generate submission number: QMS-YYYY-XXXX
-      const currentYear = date.slice(0, 4);
-      const prefix = `QMS-${currentYear}-`;
-      const { data: lastSubmission } = await client
-        .from('document_submissions')
-        .select('submission_number')
-        .like('submission_number', `${prefix}%`)
-        .order('submission_number', { ascending: false })
-        .limit(1)
-        .maybeSingle();
-
-      let nextSeq = 1;
-      if (lastSubmission?.submission_number) {
-        const parts = lastSubmission.submission_number.split('-');
-        const lastNum = parseInt(parts[parts.length - 1], 10);
-        if (!isNaN(lastNum)) nextSeq = lastNum + 1;
-      }
-      const submissionNumber = `${prefix}${String(nextSeq).padStart(4, '0')}`;
-
-      // Insert submission record
-      const created = await client.from('document_submissions').insert({
-        submission_number: submissionNumber,
-        request_date: date,
-        document_condition: condition,
-        department_id: departmentRow.data.id,
-        document_type_id: typeRow.data.id,
-        document_number: String(values.get('docNo')).trim(),
-        document_title: String(values.get('title')).trim(),
+      // Reviewer is NOT selected here: QMS Section Head assigns it at the
+      // internal handoff. The submission number is allocated by the database.
+      const result = await createSubmission(client, user.id, {
+        requestDate: date,
+        condition,
+        departmentId: departmentRow.data.id,
+        documentTypeId: typeRow.data.id,
+        documentNumber: String(values.get('docNo')).trim(),
+        title: String(values.get('title')).trim(),
         revision: String(values.get('revision')).trim(),
-        change_reason: reason.trim(),
-        requestor_name: String(values.get('pic')).trim() || user.user_metadata?.full_name || 'Pengguna QMS',
-        reviewer_id: activeReviewerId,
+        changeReason: reason.trim(),
+        requestorName: String(values.get('pic')).trim() || user.user_metadata?.full_name || 'Pengguna QMS',
         priority,
-        sla_days: targetWorkingDays,
-        due_date: dueDate,
-        status,
+        slaDays: targetWorkingDays,
+        dueDate,
         remarks: formattedRemarks,
-        created_by: user.id,
-      }).select('id').single();
+      }, { submit: status === 'submitted', file: selectedFile });
 
-      if (created.error) throw created.error;
-      const createdId = created.data.id;
-
-      // Upload attachment if provided
-      if (selectedFile) {
-        try {
-          await uploadAttachment(client, createdId, selectedFile, user.id);
-        } catch (attErr) {
-          console.error('Attachment upload error:', attErr);
-          // Don't fail the entire submission if attachment upload had an issue
-        }
-      }
-
+      // The record exists from here on: never stay on this form (a second
+      // click would create a duplicate). Problems are reported on the detail
+      // page, where the attachment/submission can be retried.
       await reload();
-      router.push(`/documents/${createdId}?created=1`);
+      const params = new URLSearchParams({ created: '1' });
+      if (result.attachmentError) params.set('attachment', 'failed');
+      else if (result.submitError) params.set('submit', 'failed');
+      else if (result.submitted) params.set('submitted', '1');
+      router.push(`/documents/${result.id}?${params.toString()}`);
     } catch (submitError) {
-      setError(
-        submitError instanceof Error
-          ? submitError.message
-          : 'Pengajuan gagal disimpan. Periksa kembali data dan akses Anda.'
-      );
+      const info = classifyQmsError(submitError);
+      console.error('[qms] create submission failed', { kind: info.kind });
+      setError(`Pengajuan belum tersimpan. ${info.message}`);
+      inFlight.current = false;
       setSaving(false);
     }
   };
@@ -232,7 +195,7 @@ export default function NewSubmission() {
 
       {error && <div className="panel data-error form-error" role="alert">{error}</div>}
 
-      <form className="submission-layout" onSubmit={event => event.preventDefault()}>
+      <form ref={formRef} className="submission-layout" onSubmit={event => event.preventDefault()}>
         <div className="submission-main">
           {/* Section 01: Entitas & Informasi Dokumen */}
           <section className="panel form-panel">
@@ -340,7 +303,7 @@ export default function NewSubmission() {
               <span className="form-step">02</span>
               <div>
                 <h2>Penanggung Jawab & Berkas Lampiran</h2>
-                <p>PIC dokumen, reviewer QMSR yang ditugaskan, dan upload berkas dokumen.</p>
+                <p>Informasi penanggung jawab dokumen dan unggahan berkas lampiran.</p>
               </div>
             </div>
 
@@ -348,16 +311,6 @@ export default function NewSubmission() {
               <label>
                 Nama PIC / Requestor
                 <input name="pic" placeholder="Nama PIC dokumen (opsional)" />
-              </label>
-
-              <label>
-                Reviewer QMSR Ditugaskan <em>*</em>
-                <select name="reviewer" defaultValue="" required>
-                  <option value="">Pilih reviewer QMSR</option>
-                  {reviewers.map(item => (
-                    <option key={item.id} value={item.id}>{item.name}</option>
-                  ))}
-                </select>
               </label>
 
               <label>
@@ -378,7 +331,8 @@ export default function NewSubmission() {
                 Unggah Dokumen Lampiran (PDF / Word / Excel, maks. 10MB)
                 <input
                   type="file"
-                  accept=".pdf,.docx,.doc,.xlsx,.xls,.png,.jpg,.jpeg"
+                  name="attachment"
+                  accept={attachmentAccept}
                   onChange={handleFileChange}
                   className="file-upload-input"
                 />

@@ -60,7 +60,7 @@ export default function MasterData() {
     ? departments.map(item => ({ id: item.id, name: item.name, detail: 'Unit kerja', sla: null }))
     : tab === 'Jenis Dokumen'
       ? documentTypes.map(item => ({ id: item.id, name: item.name, detail: 'SLA default', sla: item.sla }))
-      : tab === 'Reviewer' ? reviewers.map(item => ({ id: item.id, name: item.name, detail: 'Reviewer aktif', sla: null }))
+      : tab === 'Reviewer' ? reviewers.map(item => ({ id: item.id, name: item.name, detail: item.eligible === false ? 'Tidak dapat ditugaskan: akun nonaktif atau role bukan QMSR/Admin' : 'Reviewer aktif · dapat ditugaskan', sla: null }))
         : users.map(item => ({ id: item.id, name: item.full_name, detail: `${roleLabels[item.role] || item.role}${item.is_active ? '' : ' · Nonaktif'}`, sla: null }));
 
   const cancelEdit = () => { setEditingId(''); setEditName(''); setEditSla(7); };

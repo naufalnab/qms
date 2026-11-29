@@ -1,5 +1,12 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import {
+  attachmentContentTypes,
+  attachmentExtension,
+  classifyQmsError,
+  qmsErrorMessage,
+  validateAttachment
+} from '@/lib/qms-errors';
+import {
   departments as demoDepartments,
   documentTypes as demoTypes,
   statusLabels,
@@ -45,7 +52,7 @@ export async function loadSubmissions(client: SupabaseClient): Promise<Submissio
     client.from('document_attachments').select('id,document_id,file_name,storage_path,file_type,file_size,uploaded_by,created_at').order('created_at', { ascending: false }),
   ]);
 
-  for (const result of [submissions, departmentRows, typeRows, profiles, historyRows, followupRows]) {
+  for (const result of [submissions, departmentRows, typeRows, profiles, historyRows, followupRows, attachmentRows]) {
     if (result.error) throw result.error;
   }
 
@@ -127,21 +134,34 @@ export async function loadSubmissions(client: SupabaseClient): Promise<Submissio
   });
 }
 
+export class AttachmentUploadError extends Error {
+  constructor(message: string, readonly cause?: unknown) {
+    super(message);
+    this.name = 'AttachmentUploadError';
+  }
+}
+
 export async function uploadAttachment(
   client: SupabaseClient,
   documentId: string,
   file: File,
   userId: string
 ): Promise<Attachment> {
-  const fileExt = file.name.split('.').pop() || 'bin';
-  const cleanBase = file.name.replace(/\.[^/.]+$/, '').replace(/[^a-zA-Z0-9_-]/g, '_');
+  const invalid = validateAttachment(file);
+  if (invalid) throw new AttachmentUploadError(invalid);
+  const fileExt = attachmentExtension(file.name);
+  const contentType = attachmentContentTypes[fileExt];
+  const cleanBase = file.name.replace(/\.[^/.]+$/, '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80) || 'lampiran';
   const storagePath = `${documentId}/${Date.now()}_${cleanBase}.${fileExt}`;
 
   // 1. Upload to Supabase Storage
   const { error: uploadError } = await client.storage
     .from('qms-attachments')
-    .upload(storagePath, file, { cacheControl: '3600', upsert: false });
-  if (uploadError) throw new Error(`Upload file gagal: ${uploadError.message}`);
+    .upload(storagePath, file, { cacheControl: '3600', upsert: false, contentType });
+  if (uploadError) {
+    console.error('[qms] attachment upload failed', { kind: classifyQmsError(uploadError).kind });
+    throw new AttachmentUploadError(`Unggah berkas gagal. ${qmsErrorMessage(uploadError)}`, uploadError);
+  }
 
   // 2. Insert record into document_attachments table
   const { data: inserted, error: insertError } = await client
@@ -150,7 +170,7 @@ export async function uploadAttachment(
       document_id: documentId,
       file_name: file.name,
       storage_path: storagePath,
-      file_type: file.type || 'application/octet-stream',
+      file_type: contentType,
       file_size: file.size,
       uploaded_by: userId,
     })
@@ -158,9 +178,10 @@ export async function uploadAttachment(
     .single();
 
   if (insertError) {
-    // Attempt cleanup from storage
+    // Remove the orphaned object so a retry starts clean.
     await client.storage.from('qms-attachments').remove([storagePath]);
-    throw new Error(`Penyimpanan metadata lampiran gagal: ${insertError.message}`);
+    console.error('[qms] attachment metadata insert failed', { kind: classifyQmsError(insertError).kind });
+    throw new AttachmentUploadError(`Data lampiran gagal disimpan. ${qmsErrorMessage(insertError)}`, insertError);
   }
 
   return {
@@ -209,15 +230,29 @@ export async function loadMasterData(client: SupabaseClient) {
     if (result.error) throw result.error;
   }
 
-  const names = new Map((profiles.data ?? []).map(profile => [profile.id, profile.full_name]));
+  const profileById = new Map((profiles.data ?? []).map(profile => [profile.id, profile]));
   const reviewerById = new Map((reviewerRows.data ?? []).map(row => [row.id, row]));
   const activeReviewerIds = new Set((reviewerRows.data ?? []).filter(row => row.is_active).map(row => row.id));
   const activeReviewerProfiles = (profiles.data ?? []).filter(profile => (profile.role === 'qmsr' || profile.role === 'admin') && profile.is_active);
 
+  // Same rule as public.is_eligible_reviewer(): active reviewer row, active
+  // profile, role qmsr or admin.
+  const reviewers = (reviewerRows.data ?? [])
+    .filter(row => row.is_active && profileById.has(row.id))
+    .map(row => {
+      const profile = profileById.get(row.id)!;
+      return {
+        id: row.id,
+        name: profile.full_name,
+        eligible: Boolean(profile.is_active && (profile.role === 'qmsr' || profile.role === 'admin')),
+      };
+    })
+    .sort((a, b) => a.name.localeCompare(b.name)) as Reviewer[];
+
   return {
     departments: (departmentRows.data ?? []) as Department[],
     documentTypes: (typeRows.data ?? []).map(row => ({ id: row.id, name: row.name, sla: row.default_sla_days })) as DocumentType[],
-    reviewers: (reviewerRows.data ?? []).filter(row => row.is_active).map(row => ({ id: row.id, name: names.get(row.id) })).filter((reviewer): reviewer is Reviewer => Boolean(reviewer.name)),
+    reviewers,
     availableReviewers: activeReviewerProfiles.filter(profile => !activeReviewerIds.has(profile.id)).map(profile => ({
       id: profile.id,
       name: profile.full_name,
@@ -230,9 +265,102 @@ export const demoMasterData = {
   departments: demoDepartments,
   documentTypes: demoTypes,
   reviewers: [
-    { id: 'demo-reviewer-1', name: 'Junita Dwi Lia H.' },
-    { id: 'demo-reviewer-2', name: 'Nina Putri' },
-    { id: 'demo-reviewer-3', name: 'Rizky Hidayat' }
+    { id: 'demo-reviewer-1', name: 'Junita Dwi Lia H.', eligible: true },
+    { id: 'demo-reviewer-2', name: 'Nina Putri', eligible: true },
+    { id: 'demo-reviewer-3', name: 'Rizky Hidayat', eligible: true }
   ],
   availableReviewers: [],
 };
+
+// ---------------------------------------------------------------------------
+// Workflow writes
+// ---------------------------------------------------------------------------
+export type NewSubmissionInput = {
+  requestDate: string;
+  condition: string;
+  departmentId: string;
+  documentTypeId: string;
+  documentNumber: string;
+  title: string;
+  revision: string;
+  changeReason: string;
+  requestorName: string;
+  priority: string;
+  slaDays: number;
+  dueDate: string;
+  remarks: string;
+};
+
+export type CreateSubmissionResult = {
+  id: string;
+  submissionNumber: string;
+  submitted: boolean;
+  attachmentError?: string;
+  submitError?: string;
+};
+
+/**
+ * Creates a submission without a reviewer. The record is always created as a
+ * draft first, the optional attachment is uploaded, and only then is the draft
+ * submitted. A failed attachment therefore never produces a "submitted"
+ * document missing its file, and a retry from the detail page never creates a
+ * duplicate record. The submission number is allocated by the database.
+ */
+export async function createSubmission(
+  client: SupabaseClient,
+  userId: string,
+  input: NewSubmissionInput,
+  options: { submit: boolean; file?: File | null }
+): Promise<CreateSubmissionResult> {
+  const created = await client.from('document_submissions').insert({
+    request_date: input.requestDate,
+    document_condition: input.condition,
+    department_id: input.departmentId,
+    document_type_id: input.documentTypeId,
+    document_number: input.documentNumber,
+    document_title: input.title,
+    revision: input.revision,
+    change_reason: input.changeReason,
+    requestor_name: input.requestorName,
+    priority: input.priority,
+    sla_days: input.slaDays,
+    due_date: input.dueDate,
+    status: 'draft',
+    remarks: input.remarks,
+    created_by: userId,
+  }).select('id,submission_number').single();
+  if (created.error) throw created.error;
+
+  const result: CreateSubmissionResult = { id: created.data.id, submissionNumber: created.data.submission_number, submitted: false };
+
+  if (options.file) {
+    try {
+      await uploadAttachment(client, result.id, options.file, userId);
+    } catch (error) {
+      result.attachmentError = error instanceof Error ? error.message : qmsErrorMessage(error);
+      return result;
+    }
+  }
+
+  if (options.submit) {
+    const { error } = await client.rpc('transition_document', { p_document_id: result.id, p_new_status: 'submitted', p_note: null });
+    if (error) {
+      console.error('[qms] submit after create failed', { kind: classifyQmsError(error).kind });
+      result.submitError = qmsErrorMessage(error);
+    } else {
+      result.submitted = true;
+    }
+  }
+  return result;
+}
+
+export async function transitionSubmission(client: SupabaseClient, documentId: string, next: string, note: string | null) {
+  const { error } = await client.rpc('transition_document', { p_document_id: documentId, p_new_status: next, p_note: note });
+  if (error) throw error;
+}
+
+/** Assigns the QMSR reviewer and moves the document to qmsr_review in one transaction. */
+export async function forwardToQmsrReview(client: SupabaseClient, documentId: string, reviewerId: string, note: string | null) {
+  const { error } = await client.rpc('forward_to_qmsr_review', { p_document_id: documentId, p_reviewer_id: reviewerId, p_note: note });
+  if (error) throw error;
+}

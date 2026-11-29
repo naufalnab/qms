@@ -95,29 +95,36 @@ export default function Dashboard() {
     return filteredSubmissions.filter(doc => canViewDocument(user, doc));
   }, [filteredSubmissions, user]);
 
-  const filtered = useMemo(() => {
+  // Facet filters (no period): pending work must stay visible even when it was
+  // requested in an earlier month.
+  const facetFiltered = useMemo(() => {
     return visible.filter(doc =>
-      (period === 'all' || doc.requested.startsWith(period)) &&
       (!department || doc.department === department) &&
       (!type || doc.type === type) &&
       (!status || doc.status === status) &&
       (!pic || doc.pic === pic)
     );
-  }, [visible, period, department, type, status, pic]);
+  }, [visible, department, type, status, pic]);
+
+  // Period-scoped set for reporting KPIs and charts.
+  const filtered = useMemo(() => {
+    return facetFiltered.filter(doc => period === 'all' || doc.requested.startsWith(period));
+  }, [facetFiltered, period]);
 
   const count = (value: Status) => filtered.filter(doc => doc.status === value).length;
-  const currentQueue = filtered.filter(doc => canReviewDocument(user, doc));
+  const currentQueue = facetFiltered.filter(doc => canReviewDocument(user, doc));
   const activeDocs = filtered.filter(doc => doc.status !== 'closed' && doc.status !== 'rejected');
   const overdueDocs = activeDocs.filter(doc => getSlaStatus(doc) === 'overdue');
   const dueSoonDocs = activeDocs.filter(doc => getSlaStatus(doc) === 'due_soon');
+  const pendingWork = facetFiltered.filter(doc => doc.status !== 'closed' && doc.status !== 'rejected');
 
   // Attention documents sorted by urgency
   const attention = (
     isReviewDashboard
       ? currentQueue
       : isQms
-        ? filtered.filter(doc => doc.status === 'need_revision' || doc.status === 'approved')
-        : activeDocs.filter(
+        ? pendingWork.filter(doc => doc.status === 'need_revision' || doc.status === 'approved')
+        : pendingWork.filter(
             doc =>
               doc.status === 'need_revision' ||
               doc.status === 'approved' ||
