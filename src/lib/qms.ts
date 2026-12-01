@@ -7,7 +7,7 @@ export const defaultCompany: Company = 'PT. Baramuda Bahari';
 
 export type Department = { id: string; name: string };
 export type DocumentType = { id: string; name: string; sla: number };
-export type Reviewer = { id: string; name: string };
+export type Reviewer = { id: string; name: string; eligible?: boolean };
 export type ReviewerOption = Reviewer & { inactive: boolean };
 export type HistoryEntry = { action: string; note?: string; actor: string; at: string; role?: string };
 export type Followup = { date: string; result: string; next: string; actor: string };
@@ -74,12 +74,37 @@ export function formatRemarksWithCompany(company: Company, remarks?: string): st
   return clean ? `[${company}] ${clean}` : `[${company}]`;
 }
 
+// Mirrors public.can_view_submission() in the database. Keep both in sync.
 export function canViewDocument(user: AppUser | null, document: Submission) {
   if (!user) return false;
   if (user.role === 'admin') return true;
   if (user.role === 'qms') return document.createdBy === user.id;
-  if (user.role === 'qmsr') return document.reviewerId === user.id;
-  return document.status !== 'draft';
+  if (user.role === 'qmsr') return document.reviewerId === user.id && document.status !== 'draft';
+  if (user.role === 'qms_section_head') return document.status !== 'draft';
+  return false;
+}
+
+// Mirrors public.can_add_attachment() in the database.
+export function canUploadAttachment(user: AppUser | null, document: Submission) {
+  if (!user) return false;
+  if (user.role === 'admin') return true;
+  if (user.role === 'qms') return document.createdBy === user.id && ['draft', 'need_revision'].includes(document.status);
+  if (user.role === 'qms_section_head') return ['submitted', 'resubmitted', 'under_review'].includes(document.status);
+  return user.role === 'qmsr' && document.reviewerId === user.id && document.status === 'qmsr_review';
+}
+
+/** Section Head / Admin forward from first-stage review to QMSR; requires reviewer selection. */
+export function requiresReviewerSelection(next: Status) {
+  return next === 'qmsr_review';
+}
+
+/**
+ * Reviewer preselected at the handoff: the historical assignment when still
+ * eligible (re-review after revision), otherwise the only eligible reviewer.
+ */
+export function defaultHandoffReviewer(document: Pick<Submission, 'reviewerId'>, eligible: Reviewer[]) {
+  if (document.reviewerId && eligible.some(item => item.id === document.reviewerId)) return document.reviewerId;
+  return eligible.length === 1 ? eligible[0].id : '';
 }
 
 export function canSubmitDocument(user: AppUser | null) {

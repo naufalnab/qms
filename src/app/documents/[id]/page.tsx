@@ -1,14 +1,18 @@
 'use client';
 
 import Link from 'next/link';
-import { use, useState } from 'react';
+import { useSearchParams } from 'next/navigation';
+import { use, useRef, useState } from 'react';
 import {
   calculateAging,
   calculateBusinessDueDate,
   canEditSubmission,
   canPerformWorkflowAction,
   canReviewDocument,
+  canUploadAttachment,
   companies,
+  defaultHandoffReviewer,
+  requiresReviewerSelection,
   formatDate,
   formatDateTime,
   formatRemarksWithCompany,
@@ -26,7 +30,8 @@ import {
   type Followup,
   type HistoryEntry
 } from '@/lib/qms';
-import { getAttachmentDownloadUrl, uploadAttachment } from '@/lib/qms-data';
+import { forwardToQmsrReview, getAttachmentDownloadUrl, transitionSubmission, uploadAttachment } from '@/lib/qms-data';
+import { attachmentAccept, classifyQmsError, qmsErrorMessage, validateAttachment } from '@/lib/qms-errors';
 import { CompanyBadge, PageHeading, PriorityBadge, SlaBadge, StatusBadge } from '@/components/ui';
 import { useQmsData } from '@/components/qms-data-provider';
 import { getSupabaseBrowserClient, isDemoMode } from '@/lib/supabase/client';
@@ -45,12 +50,16 @@ const transitionActions: Status[] = [
 type EditValues = Pick<
   Submission,
   'title' | 'condition' | 'department' | 'type' | 'docNo' | 'revision' | 'pic' | 'priority' | 'requested' | 'reason' | 'remarks' | 'company'
-> & { reviewerId: string };
+>;
 
 export default function DocumentDetail({ params }: { params: Promise<{ id: string }> }) {
   const { id } = use(params);
+  const searchParams = useSearchParams();
   const { submissions, departments, documentTypes, reviewers, user, loading, error, reload } = useQmsData();
   const doc = submissions.find(item => item.id === id);
+  const eligibleReviewers = reviewers.filter(item => item.eligible !== false);
+  const [handoffReviewerId, setHandoffReviewerId] = useState<string | null>(null);
+  const actionInFlight = useRef(false);
 
   const [statusOverride, setStatusOverride] = useState<Status | null>(null);
   const [editing, setEditing] = useState(false);
@@ -94,6 +103,21 @@ export default function DocumentDetail({ params }: { params: Promise<{ id: strin
   const allowed = transitionActions.filter(next => canPerformWorkflowAction(user, currentDocument, next));
   const canAddFollowUp = user?.role === 'admin' || (user?.role === 'qms' && user.id === doc.createdBy) || canReview;
   const slaDetail = getDetailedSlaStatus(currentDocument);
+  const canUpload = canUploadAttachment(user, currentDocument);
+  const showHandoffPicker = allowed.some(requiresReviewerSelection);
+  const selectedReviewerId = handoffReviewerId ?? defaultHandoffReviewer(currentDocument, eligibleReviewers);
+  const noReviewerMessage = user?.role === 'admin'
+    ? 'Belum ada reviewer QMSR aktif. Daftarkan akun QMSR di Master Data → Reviewer sebelum meneruskan dokumen.'
+    : 'Belum ada reviewer QMSR aktif yang dapat ditugaskan. Minta Admin mendaftarkan akun QMSR di Master Data → Reviewer. Review tahap 1 tetap dapat dilanjutkan.';
+  const creationNotice = status === 'draft' && searchParams.get('attachment') === 'failed'
+    ? { tone: 'error', text: 'Dokumen tersimpan sebagai DRAFT, tetapi lampiran gagal diunggah sehingga dokumen belum dikirim. Unggah ulang lampiran di bagian “Lampiran Dokumen Mutu”, lalu tekan “Diajukan”.' }
+    : status === 'draft' && searchParams.get('submit') === 'failed'
+      ? { tone: 'error', text: 'Dokumen tersimpan sebagai DRAFT, tetapi pengiriman belum berhasil. Tekan “Diajukan” di panel Workflow untuk mencoba lagi.' }
+      : searchParams.get('submitted') === '1'
+        ? { tone: 'ok', text: `Pengajuan ${doc.number} berhasil dikirim dan menunggu review QMS Section Head.` }
+        : searchParams.get('created') === '1'
+          ? { tone: 'ok', text: `Draft ${doc.number} berhasil disimpan.` }
+          : null;
 
   const startEditing = () => {
     setEditValues({
@@ -105,7 +129,6 @@ export default function DocumentDetail({ params }: { params: Promise<{ id: strin
       docNo: doc.docNo,
       revision: doc.revision,
       pic: doc.pic,
-      reviewerId: reviewers.find(item => item.name === doc.reviewer)?.id || '',
       priority: doc.priority,
       requested: doc.requested,
       reason: doc.reason,
@@ -145,7 +168,6 @@ export default function DocumentDetail({ params }: { params: Promise<{ id: strin
         docNo: editValues.docNo,
         revision: editValues.revision,
         pic: editValues.pic,
-        reviewer: reviewers.find(item => item.id === editValues.reviewerId)?.name || doc.reviewer,
         priority: editValues.priority,
         requested: editValues.requested,
         reason: editValues.reason,
@@ -167,19 +189,15 @@ export default function DocumentDetail({ params }: { params: Promise<{ id: strin
       return;
     }
 
-    const [departmentRow, reviewerRow] = await Promise.all([
-      client.from('departments').select('id').eq('name', editValues.department).single(),
-      editValues.reviewerId
-        ? client.from('reviewers').select('id').eq('id', editValues.reviewerId).eq('is_active', true).maybeSingle()
-        : Promise.resolve({ data: null, error: null })
-    ]);
-
-    if (departmentRow.error || !departmentRow.data || (editValues.reviewerId && (reviewerRow.error || !reviewerRow.data))) {
-      setEditMessage('Departemen atau reviewer tidak valid/aktif.');
+    const departmentRow = await client.from('departments').select('id').eq('name', editValues.department).maybeSingle();
+    if (departmentRow.error || !departmentRow.data) {
+      setEditMessage(departmentRow.error ? qmsErrorMessage(departmentRow.error) : 'Departemen tidak valid atau tidak aktif.');
       setBusy(false);
       return;
     }
 
+    // reviewer_id is intentionally not part of metadata edits: it is assigned
+    // by QMS Section Head / Admin when forwarding to QMSR review.
     const { data: updated, error: updateError } = await client
       .from('document_submissions')
       .update({
@@ -190,7 +208,6 @@ export default function DocumentDetail({ params }: { params: Promise<{ id: strin
         document_number: editValues.docNo.trim(),
         revision: editValues.revision.trim(),
         requestor_name: editValues.pic.trim(),
-        reviewer_id: reviewerRow.data?.id || null,
         priority: editValues.priority,
         request_date: editValues.requested,
         change_reason: editValues.reason.trim(),
@@ -203,7 +220,7 @@ export default function DocumentDetail({ params }: { params: Promise<{ id: strin
       .maybeSingle();
 
     if (updateError) {
-      setEditMessage(updateError.message);
+      setEditMessage(qmsErrorMessage(updateError));
       setBusy(false);
       return;
     }
@@ -229,6 +246,14 @@ export default function DocumentDetail({ params }: { params: Promise<{ id: strin
       setMessage('Catatan wajib diisi untuk revisi atau penolakan.');
       return;
     }
+    if (requiresReviewerSelection(next) && !selectedReviewerId) {
+      setMessage(eligibleReviewers.length
+        ? 'Pilih reviewer QMSR sebelum meneruskan dokumen ke review final.'
+        : noReviewerMessage);
+      return;
+    }
+    if (actionInFlight.current) return;
+    actionInFlight.current = true;
 
     setBusy(true);
     setMessage('');
@@ -248,6 +273,7 @@ export default function DocumentDetail({ params }: { params: Promise<{ id: strin
       setNote('');
       setMessage(`Status berhasil diperbarui: ${statusLabels[next]}`);
       setBusy(false);
+      actionInFlight.current = false;
       return;
     }
 
@@ -255,44 +281,43 @@ export default function DocumentDetail({ params }: { params: Promise<{ id: strin
     if (!client) {
       setMessage('Konfigurasi Supabase tidak tersedia.');
       setBusy(false);
+      actionInFlight.current = false;
       return;
     }
 
-    const { error: transitionError } = await client.rpc('transition_document', {
-      p_document_id: id,
-      p_new_status: next,
-      p_note: note || null
-    });
-
-    if (transitionError) {
-      // Fallback: If RPC has a permission check error, attempt direct update
-      const { error: directError } = await client
-        .from('document_submissions')
-        .update({ status: next })
-        .eq('id', id);
-
-      if (directError) {
-        setMessage(transitionError.message);
+    // No client-side fallback: the database is the authority for workflow
+    // transitions. A rejected transition is reported, never masked.
+    try {
+      if (requiresReviewerSelection(next)) {
+        await forwardToQmsrReview(client, id, selectedReviewerId, note.trim() || null);
       } else {
-        setStatusOverride(next);
-        setNote('');
-        setMessage(`Status diperbarui: ${statusLabels[next]}`);
-        await reload();
+        await transitionSubmission(client, id, next, note.trim() || null);
       }
-    } else {
       setStatusOverride(next);
       setNote('');
-      setMessage(`Status diperbarui: ${statusLabels[next]}`);
+      setHandoffReviewerId(null);
+      setMessage(requiresReviewerSelection(next)
+        ? `Dokumen diteruskan ke ${eligibleReviewers.find(item => item.id === selectedReviewerId)?.name || 'reviewer QMSR'} untuk review final.`
+        : `Status diperbarui: ${statusLabels[next]}`);
       await reload();
+    } catch (transitionError) {
+      const info = classifyQmsError(transitionError);
+      console.error('[qms] workflow transition failed', { next, kind: info.kind });
+      setMessage(info.message);
+      if (info.kind === 'stale_status') await reload();
+    } finally {
+      setBusy(false);
+      actionInFlight.current = false;
     }
-    setBusy(false);
   };
 
   const handleFileUpload = async (event: React.ChangeEvent<HTMLInputElement>) => {
     if (!event.target.files || !event.target.files[0]) return;
     const file = event.target.files[0];
-    if (file.size > 10485760) {
-      setUploadMsg('Ukuran berkas maksimal adalah 10MB.');
+    event.target.value = '';
+    const invalid = validateAttachment(file);
+    if (invalid) {
+      setUploadMsg(invalid);
       return;
     }
 
@@ -345,7 +370,7 @@ export default function DocumentDetail({ params }: { params: Promise<{ id: strin
       const url = await getAttachmentDownloadUrl(client, storagePath);
       window.open(url, '_blank');
     } catch (err) {
-      alert(`Gagal mengunduh file: ${err instanceof Error ? err.message : 'Kesalahan jaringan'}`);
+      setUploadMsg(`Gagal mengunduh berkas. ${qmsErrorMessage(err)}`);
     }
   };
 
@@ -407,6 +432,15 @@ export default function DocumentDetail({ params }: { params: Promise<{ id: strin
         <Link href="/documents">← Kembali ke dokumen</Link>
         <span>QMS / Dokumen / {doc.docNo}</span>
       </div>
+
+      {creationNotice && (
+        <div
+          className={`panel ${creationNotice.tone === 'error' ? 'data-error' : 'inline-message'} creation-notice`}
+          role={creationNotice.tone === 'error' ? 'alert' : 'status'}
+        >
+          {creationNotice.text}
+        </div>
+      )}
 
       <div className="detail-title-row">
         <PageHeading
@@ -558,19 +592,6 @@ export default function DocumentDetail({ params }: { params: Promise<{ id: strin
                   />
                 </label>
 
-                <label className="metadata-edit-field">
-                  Reviewer QMSR
-                  <select
-                    value={editValues.reviewerId}
-                    onChange={event => updateEditValue('reviewerId', event.target.value)}
-                  >
-                    <option value="">Belum ditentukan</option>
-                    {reviewers.map(item => (
-                      <option key={item.id} value={item.id}>{item.name}</option>
-                    ))}
-                  </select>
-                </label>
-
                 <label className="metadata-edit-field metadata-edit-wide">
                   Alasan Perubahan
                   <textarea
@@ -685,15 +706,19 @@ export default function DocumentDetail({ params }: { params: Promise<{ id: strin
                 <div className="eyebrow">BERKAS PENDUKUNG</div>
                 <h2>Lampiran Dokumen Mutu ({doc.attachments?.length || 0})</h2>
               </div>
-              <label className="button secondary button-small file-upload-btn">
-                <span>＋</span> Unggah Berkas
-                <input
-                  type="file"
-                  onChange={handleFileUpload}
-                  disabled={uploadingFile}
-                  style={{ display: 'none' }}
-                />
-              </label>
+              {canUpload && (
+                <label className="button secondary button-small file-upload-btn">
+                  <span>＋</span> {uploadingFile ? 'Mengunggah…' : 'Unggah Berkas'}
+                  <input
+                    type="file"
+                    accept={attachmentAccept}
+                    aria-label="Unggah berkas lampiran"
+                    onChange={handleFileUpload}
+                    disabled={uploadingFile}
+                    style={{ display: 'none' }}
+                  />
+                </label>
+              )}
             </div>
 
             {uploadMsg && <div className="inline-message" role="status">{uploadMsg}</div>}
@@ -720,7 +745,9 @@ export default function DocumentDetail({ params }: { params: Promise<{ id: strin
                 ))
               ) : (
                 <p className="muted-copy">
-                  Belum ada berkas lampiran yang diunggah. Klik &quot;Unggah Berkas&quot; untuk melampirkan draf PDF, Word, atau Excel.
+                  {canUpload
+                    ? 'Belum ada berkas lampiran yang diunggah. Klik "Unggah Berkas" untuk melampirkan PDF, Word, atau Excel (maks. 10 MB).'
+                    : 'Belum ada berkas lampiran pada dokumen ini.'}
                 </p>
               )}
             </div>
@@ -820,19 +847,37 @@ export default function DocumentDetail({ params }: { params: Promise<{ id: strin
               </label>
             )}
 
+            {showHandoffPicker && (
+              <label className="workflow-note handoff-reviewer">
+                Reviewer QMSR untuk Review Final <em>(wajib saat diteruskan ke QMSR)</em>
+                <select
+                  aria-label="Reviewer QMSR untuk review final"
+                  value={selectedReviewerId}
+                  disabled={busy || eligibleReviewers.length === 0}
+                  onChange={event => setHandoffReviewerId(event.target.value)}
+                >
+                  <option value="">{eligibleReviewers.length ? 'Pilih reviewer QMSR' : 'Belum ada reviewer QMSR aktif'}</option>
+                  {eligibleReviewers.map(item => (
+                    <option key={item.id} value={item.id}>{item.name}</option>
+                  ))}
+                </select>
+                {eligibleReviewers.length === 0 && <small className="handoff-warning" role="alert">{noReviewerMessage}</small>}
+              </label>
+            )}
+
             {message && <div className="inline-message" role="status">{message}</div>}
 
             {allowed.map(next => (
               <button
                 key={next}
-                disabled={busy}
+                disabled={busy || (requiresReviewerSelection(next) && !selectedReviewerId)}
                 className={`workflow-button ${next === 'approved' ? 'approve' : ''} ${next === 'rejected' ? 'reject' : ''}`}
                 onClick={() => void apply(next)}
               >
                 <span>
                   {next === 'need_revision' ? '↻' : next === 'approved' ? '✓' : next === 'rejected' ? '×' : '→'}
                 </span>
-                {statusLabels[next]}
+                {requiresReviewerSelection(next) ? 'Teruskan ke Review QMSR' : statusLabels[next]}
               </button>
             ))}
 
